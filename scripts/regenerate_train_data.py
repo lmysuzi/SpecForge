@@ -15,16 +15,20 @@ python3 -m sglang.launch_server \
 	--port 30000 \
 	--dtype bfloat16
 
+CUDA_VISIBLE_DEVICES=1 python -m sglang.launch_server \
+  --model /lmy/lmy_files/Qwen3-4B \
+  --cuda-graph-bs 32 64 128 \
+  --dtype bfloat16 --mem-frac=0.8 --port 30001
 
 2. Regenerate the dataset using the `regenerate_train_data.py` script.
 python scripts/regenerate_train_data.py \
-    --model meta-llama/Llama-3.1-8B-Instruct \
+    --model /lmy/lmy_files/Qwen3-4B \
     --concurrency 128 \
-    --max-tokens 4096 \
-    --server-address localhost:30000 \
+    --max-tokens 3072 \
+    --server-address localhost:30001 localhost:30002 localhost:30003 localhost:30004 localhost:30005 localhost:30006 localhost:30007 \
     --temperature 0.8 \
-    --input-file-path ./cache/dataset/sharegpt_train.jsonl \
-    --output-file-path ./cache/dataset/sharegpt_train_regen.jsonl
+    --input-file-path ./cache/dataset/nemotron_codealpaca.jsonl \
+    --output-file-path ./cache/dataset/train_regen-qwen3-4b-non-think.jsonl
 """
 
 import argparse
@@ -56,6 +60,11 @@ def parse_arguments():
         "--is-gpt-oss",
         action="store_true",
         help="Whether the model is a GPT-OSS model",
+    )
+    model_group.add_argument(
+        "--disable-thinking",
+        action="store_true",
+        help="Disable thinking/reasoning mode in chat template using chat_template_kwargs",
     )
 
     # sampling params
@@ -181,6 +190,8 @@ def build_query_kwargs(args, messages, max_tokens=None):
     extra_body = {}
     if args.top_k is not None:
         extra_body["top_k"] = args.top_k
+    if getattr(args, "disable_thinking", False):
+        extra_body["chat_template_kwargs"] = {"enable_thinking": False}
     if extra_body:
         query_kwargs["extra_body"] = extra_body
     if args.is_gpt_oss:

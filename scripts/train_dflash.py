@@ -88,6 +88,8 @@ def parse_args():
     dataset_group = parser.add_argument_group("dataset")
     dataset_group.add_argument("--train-data-path", type=str, required=True)
     dataset_group.add_argument("--eval-data-path", type=str, default=None)
+    dataset_group.add_argument("--train-hidden-states-path", type=str, default=None)
+    dataset_group.add_argument("--eval-hidden-states-path", type=str, default=None)
     dataset_group.add_argument("--chat-template", type=str, default="qwen")
     dataset_group.add_argument("--is-preformatted", action="store_true")
     dataset_group.add_argument("--dataloader-num-workers", type=int, default=8)
@@ -142,25 +144,9 @@ def parse_args():
     return parser.parse_args()
 
 
-def build_models(args) -> Tuple[DFlashTargetModel, DFlashDraftModel]:
+def build_models(args, is_online) -> Tuple[DFlashTargetModel, DFlashDraftModel]:
     """Build target model (backend wrapper) and draft model."""
-    print_on_rank0(
-        f"Loading target model from {args.target_model_path} using {args.target_model_backend} backend"
-    )
-
-    target_model_kwargs = {}
-    if args.target_model_backend == "sglang":
-        target_model_kwargs = SGLangBackendArgs.from_args(args).to_kwargs()
-
-    target_model = get_dflash_target_model(
-        pretrained_model_name_or_path=args.target_model_path,
-        backend=args.target_model_backend,
-        torch_dtype=torch.bfloat16,
-        device="cuda" if args.target_model_backend == "hf" else None,
-        trust_remote_code=args.trust_remote_code,
-        **target_model_kwargs,
-    )
-
+    
     if args.draft_config_path:
         draft_config = AutoConfig.from_pretrained(args.draft_config_path)
         print_on_rank0(f"Loaded draft config from {args.draft_config_path}")
@@ -180,8 +166,6 @@ def build_models(args) -> Tuple[DFlashTargetModel, DFlashDraftModel]:
 
     draft_model = DFlashDraftModel(draft_config).cuda().to(torch.bfloat16)
 
-    target_model.set_capture_layers(draft_model.target_layer_ids)
-
     print_on_rank0(
         f"Draft config: block_size={draft_config.block_size}, "
         f"num_hidden_layers={draft_config.num_hidden_layers}, "
@@ -190,6 +174,31 @@ def build_models(args) -> Tuple[DFlashTargetModel, DFlashDraftModel]:
     print_on_rank0(
         f"Draft model parameters: {sum(p.numel() for p in draft_model.parameters()):,}"
     )
+
+    # build target model
+    if is_online:
+        print_on_rank0(
+            f"Loading target model from {args.target_model_path} using {args.target_model_backend} backend"
+        )
+
+        target_model_kwargs = {}
+        if args.target_model_backend == "sglang":
+            target_model_kwargs = SGLangBackendArgs.from_args(args).to_kwargs()
+
+        target_model = get_dflash_target_model(
+            pretrained_model_name_or_path=args.target_model_path,
+            backend=args.target_model_backend,
+            torch_dtype=torch.bfloat16,
+            device="cuda" if args.target_model_backend == "hf" else None,
+            trust_remote_code=args.trust_remote_code,
+            **target_model_kwargs,
+        )
+
+        target_model.set_capture_layers(draft_model.target_layer_ids)
+
+    else:
+        # TODO: Add support for loading hidden states from disk for offline training
+        target_model = None
 
     return target_model, draft_model
 
@@ -345,7 +354,11 @@ def main():
     init_distributed(timeout=args.dist_timeout, tp_size=args.tp_size)
     print_with_rank("Initialized distributed")
 
-    target_model, draft_model = build_models(args)
+    is_online = (
+        args.train_data_path is not None and args.train_hidden_states_path is None
+    )
+
+    target_model, draft_model = build_models(args, is_online)
 
     draft_model_last_checkpoint = None
     if args.ckpt_dir is not None:
@@ -482,10 +495,14 @@ def main():
             input_ids = data["input_ids"].cuda()
             attention_mask = data["attention_mask"].cuda()
             loss_mask = data["loss_mask"].cuda()
-            target_output = target_model.generate_dflash_data(
-                input_ids, attention_mask, loss_mask
-            )
-            hidden_states = target_output.hidden_states.cuda()  # Ensure on GPU
+
+            if is_online:
+                target_output = target_model.generate_dflash_data(
+                    input_ids, attention_mask, loss_mask
+                )
+                hidden_states = target_output.hidden_states.cuda()  # Ensure on GPU
+            else:
+                hidden_states = data["hidden_states"].cuda()
 
             loss, accuracy = dflash_model(
                 input_ids=input_ids,

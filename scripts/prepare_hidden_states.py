@@ -6,6 +6,18 @@ By generating hidden states in advance, we can avoid:
 
 Optimized for lower memory usage and higher efficiency.
 
+torchrun --nproc_per_node=1 scripts/prepare_hidden_states.py \
+    --target-model-path /lmy/lmy_files/Qwen3-4B \
+    --data-path ./cache/dataset/train_regen-qwen3-4b-non-think.jsonl \
+    --output-path ./cache/hidden_states/dflash_test \
+    --chat-template qwen \
+    --is-dflash \
+    --aux-hidden-states-layers "1,9,17,25,33" \
+    --max-length 512 \
+    --tp-size 1 \
+    --batch-size 2 \
+    --num-samples 10 
+
 Usage:
 torchrun --nproc_per_node=8 \
     scripts/prepare_hidden_states.py \
@@ -58,6 +70,10 @@ from specforge.distributed import (
     is_tp_rank_0,
 )
 from specforge.modeling.target import Eagle3TargetModel, get_eagle3_target_model
+from specforge.modeling.target.dflash_target_model import (
+    DFlashTargetModel,
+    get_dflash_target_model,
+)
 from specforge.utils import (
     print_args_with_dots,
     print_with_rank,
@@ -102,6 +118,7 @@ def parse_args():
     )
     data_group.add_argument("--num-samples", type=int, default=None)
     data_group.add_argument("--build-dataset-num-proc", type=int, default=8)
+    data_group.add_argument("--is-dflash", action="store_true", help="Whether the dataset is for dflash (which uses a different data format)")
 
     inference_group = parser.add_argument_group("inference")
     inference_group.add_argument("--tp-size", type=int, default=1)
@@ -162,7 +179,7 @@ def parse_args():
 
 def build_target_model(
     args: argparse.Namespace, model_config: AutoConfig
-) -> Tuple[Eagle3TargetModel, Optional[AutoProcessor]]:
+):
     """
     Build the target model according to the arguments.
 
@@ -185,6 +202,16 @@ def build_target_model(
             .eval()
             .cuda()
         )
+    elif args.is_dflash:
+        target_model_kwargs = SGLangBackendArgs.from_args(args).to_kwargs()
+        target_model = get_dflash_target_model(
+            pretrained_model_name_or_path=args.target_model_path,
+            backend="sglang",  # we set this as the default backend to minimize precision mismatch in training and serving
+            torch_dtype=torch.bfloat16,
+            device="cuda",
+            trust_remote_code=args.trust_remote_code,
+            **target_model_kwargs,
+        )
     else:
         target_model_kwargs = SGLangBackendArgs.from_args(args).to_kwargs()
         target_model = get_eagle3_target_model(
@@ -201,7 +228,10 @@ def build_target_model(
             **target_model_kwargs,
         )
     # Set auxiliary hidden states layers if specified
-    target_model.set_aux_hidden_states_layers(args.aux_hidden_states_layers)
+    if args.is_dflash:
+        target_model.set_capture_layers(args.aux_hidden_states_layers)
+    else:
+        target_model.set_aux_hidden_states_layers(args.aux_hidden_states_layers)
 
     if args.is_vlm:
         processor = AutoProcessor.from_pretrained(args.target_model_path)
